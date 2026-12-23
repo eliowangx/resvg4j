@@ -1,0 +1,281 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-test:
+    name: Rust Unit Tests & Clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+
+      - name: Run cargo test
+        working-directory: native
+        run: cargo test --locked
+
+      - name: Run cargo clippy
+        working-directory: native
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  build-natives:
+    name: Build Native (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.17
+            expected_elf: x86-64
+            use_zigbuild: true
+            lib_name: libresvg4j.so
+          - platform: linux-aarch64
+            os: ubuntu-22.04
+            rust_target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.17
+            expected_elf: ARM aarch64
+            use_zigbuild: true
+            lib_name: libresvg4j.so
+          - platform: windows-x86_64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            expected_elf: ''
+            use_zigbuild: false
+            lib_name: resvg4j.dll
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: ${{ matrix.platform }}
+
+      - name: Install Zig (Linux glibc 2.17)
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Build release cdylib (cargo-zigbuild)
+        if: matrix.use_zigbuild
+        working-directory: native
+        run: cargo zigbuild --locked --release --target ${{ matrix.zig_target }}
+
+      - name: Build release cdylib (cargo)
+        if: ${{ !matrix.use_zigbuild }}
+        working-directory: native
+        run: cargo build --locked --release --target ${{ matrix.rust_target }}
+
+      - name: Stage native artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "native/dist/${{ matrix.platform }}"
+          cp "native/target/${{ matrix.rust_target }}/release/${{ matrix.lib_name }}" \
+             "native/dist/${{ matrix.platform }}/${{ matrix.lib_name }}"
+          ls -lh "native/dist/${{ matrix.platform }}/${{ matrix.lib_name }}"
+
+      - name: Verify Linux ELF architecture and glibc <= 2.17
+        if: matrix.use_zigbuild
+        shell: bash
+        env:
+          LIB_PATH: native/dist/${{ matrix.platform }}/${{ matrix.lib_name }}
+          EXPECTED_ELF: ${{ matrix.expected_elf }}
+        run: |
+          set -euo pipefail
+          FILE_INFO=$(file "$LIB_PATH")
+          echo "$FILE_INFO"
+          if ! printf '%s\n' "$FILE_INFO" | grep -q "$EXPECTED_ELF"; then
+            echo "ERROR: Expected ELF architecture '$EXPECTED_ELF', got: $FILE_INFO" >&2
+            exit 1
+          fi
+          OBJDUMP_OUT=$(objdump -T "$LIB_PATH")
+          VERSIONS=$(printf '%s\n' "$OBJDUMP_OUT" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV)
+          if [ -z "$VERSIONS" ]; then
+            echo "ERROR: Failed to extract GLIBC symbol versions from $LIB_PATH" >&2
+            exit 1
+          fi
+          echo "Referenced GLIBC versions:"
+          echo "$VERSIONS"
+          MAX_VER=$(printf '%s\n' "$VERSIONS" | tail -n 1 | sed 's/GLIBC_//')
+          HIGHEST=$(printf '2.17\n%s\n' "$MAX_VER" | sort -V | tail -n 1)
+          if [ "$HIGHEST" != "2.17" ]; then
+            echo "ERROR: Found GLIBC symbol newer than 2.17: GLIBC_$MAX_VER" >&2
+            exit 1
+          fi
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: native/dist/${{ matrix.platform }}/${{ matrix.lib_name }}
+          if-no-files-found: error
+
+  # Single macOS runner: builds both ARM64 & Intel dylibs AND verifies JDK 25 MR-JAR (FFM) + JDK 21/17 (JNI)
+  macos-build-and-test:
+    name: macOS Build (arm64 & x86_64) + Java 17 / 21 / 25
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: macos-dual
+
+      - name: Build macOS Apple Silicon (aarch64) & Intel (x86_64) cdylibs
+        working-directory: native
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+
+      - name: Stage and verify macOS binaries
+        run: |
+          set -euo pipefail
+          mkdir -p native/dist/macos-aarch64 native/dist/macos-x86_64
+          cp native/target/aarch64-apple-darwin/release/libresvg4j.dylib native/dist/macos-aarch64/libresvg4j.dylib
+          cp native/target/x86_64-apple-darwin/release/libresvg4j.dylib native/dist/macos-x86_64/libresvg4j.dylib
+          file native/dist/macos-aarch64/libresvg4j.dylib | grep -q "arm64"
+          file native/dist/macos-x86_64/libresvg4j.dylib | grep -q "x86_64"
+          ls -lh native/dist/macos-aarch64/libresvg4j.dylib native/dist/macos-x86_64/libresvg4j.dylib
+
+      - name: Upload macOS aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-aarch64
+          path: native/dist/macos-aarch64/libresvg4j.dylib
+          if-no-files-found: error
+
+      - name: Upload macOS x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-x86_64
+          path: native/dist/macos-x86_64/libresvg4j.dylib
+          if-no-files-found: error
+
+      - name: Set up JDK 25 (build Multi-Release JAR with Java 17 base + Java 22 FFM)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Build MR-JAR and verify FFM backend (JDK 25)
+        run: |
+          set -euo pipefail
+          ./mvnw install -B "-Dresvg4j.core.test.native.path=${{ github.workspace }}/native/dist/macos-aarch64/libresvg4j.dylib"
+          jar tf resvg4j-core/target/resvg4j-core-*.jar | grep -q "^META-INF/versions/22/dev/rsgo/resvg4j/FfmNativeBridge.class$"
+          jar tf resvg4j-core/target/resvg4j-core-*.jar | grep -q "^META-INF/versions/22/dev/rsgo/resvg4j/NativeBridgeProvider.class$"
+
+      - name: Set up JDK 21 (verify same MR-JAR routes to JNI)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify same MR-JAR on JDK 21
+        run: ./mvnw failsafe:integration-test failsafe:verify -pl resvg4j -B
+
+      - name: Set up JDK 17 (verify same MR-JAR routes to JNI)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify same MR-JAR on JDK 17
+        run: ./mvnw failsafe:integration-test failsafe:verify -pl resvg4j -B
+
+  java-test:
+    name: Java ${{ matrix.java }} (${{ matrix.target.platform }})
+    needs: [build-natives, macos-build-and-test]
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21', '25']
+        target:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            lib_name: libresvg4j.so
+          - os: windows-latest
+            platform: windows-x86_64
+            lib_name: resvg4j.dll
+
+    runs-on: ${{ matrix.target.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux CJK & DejaVu fonts for text tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-dejavu-core fonts-noto-cjk
+
+      - name: Download all 5 prebuilt native binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native/dist
+          merge-multiple: false
+
+      - name: Flatten downloaded native directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          for d in native/dist/native-*; do
+            plat="${d#native/dist/native-}"
+            mv "$d" "native/dist/$plat"
+          done
+          find native/dist -maxdepth 2 -type f -ls
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Build and test all Maven modules (zero Rust on test runner)
+        shell: bash
+        run: |
+          ./mvnw verify -B \
+            "-Dresvg4j.core.test.native.path=${{ github.workspace }}/native/dist/${{ matrix.target.platform }}/${{ matrix.target.lib_name }}"

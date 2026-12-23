@@ -1,0 +1,594 @@
+name: Release (Maven Central & GitHub)
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: true
+        type: string
+      publish_central:
+        description: 'Publish artifacts to Maven Central (Sonatype Central Portal)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-test:
+    name: Rust Unit Tests & Clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+
+      - name: Run cargo test
+        working-directory: native
+        run: cargo test --locked
+
+      - name: Run cargo clippy
+        working-directory: native
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  build-natives:
+    name: Build Native (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.17
+            expected_elf: x86-64
+            use_zigbuild: true
+            lib_name: libresvg4j.so
+          - platform: linux-aarch64
+            os: ubuntu-22.04
+            rust_target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.17
+            expected_elf: ARM aarch64
+            use_zigbuild: true
+            lib_name: libresvg4j.so
+          - platform: windows-x86_64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            expected_elf: ''
+            use_zigbuild: false
+            lib_name: resvg4j.dll
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: ${{ matrix.platform }}
+
+      - name: Install Zig (Linux glibc 2.17)
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Build release cdylib (cargo-zigbuild)
+        if: matrix.use_zigbuild
+        working-directory: native
+        run: cargo zigbuild --locked --release --target ${{ matrix.zig_target }}
+
+      - name: Build release cdylib (cargo)
+        if: ${{ !matrix.use_zigbuild }}
+        working-directory: native
+        run: cargo build --locked --release --target ${{ matrix.rust_target }}
+
+      - name: Stage native artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "native/dist/${{ matrix.platform }}"
+          cp "native/target/${{ matrix.rust_target }}/release/${{ matrix.lib_name }}" \
+             "native/dist/${{ matrix.platform }}/${{ matrix.lib_name }}"
+          ls -lh "native/dist/${{ matrix.platform }}/${{ matrix.lib_name }}"
+
+      - name: Verify Linux ELF architecture and glibc <= 2.17
+        if: matrix.use_zigbuild
+        shell: bash
+        env:
+          LIB_PATH: native/dist/${{ matrix.platform }}/${{ matrix.lib_name }}
+          EXPECTED_ELF: ${{ matrix.expected_elf }}
+        run: |
+          set -euo pipefail
+          FILE_INFO=$(file "$LIB_PATH")
+          echo "$FILE_INFO"
+          if ! printf '%s\n' "$FILE_INFO" | grep -q "$EXPECTED_ELF"; then
+            echo "ERROR: Expected ELF architecture '$EXPECTED_ELF', got: $FILE_INFO" >&2
+            exit 1
+          fi
+          OBJDUMP_OUT=$(objdump -T "$LIB_PATH")
+          VERSIONS=$(printf '%s\n' "$OBJDUMP_OUT" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV)
+          if [ -z "$VERSIONS" ]; then
+            echo "ERROR: Failed to extract GLIBC symbol versions from $LIB_PATH" >&2
+            exit 1
+          fi
+          echo "Referenced GLIBC versions:"
+          echo "$VERSIONS"
+          MAX_VER=$(printf '%s\n' "$VERSIONS" | tail -n 1 | sed 's/GLIBC_//')
+          HIGHEST=$(printf '2.17\n%s\n' "$MAX_VER" | sort -V | tail -n 1)
+          if [ "$HIGHEST" != "2.17" ]; then
+            echo "ERROR: Found GLIBC symbol newer than 2.17: GLIBC_$MAX_VER" >&2
+            exit 1
+          fi
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: native/dist/${{ matrix.platform }}/${{ matrix.lib_name }}
+          if-no-files-found: error
+
+  macos-build-and-test:
+    name: macOS Build (arm64 & x86_64) + Java 17 / 21 / 25
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: macos-dual
+
+      - name: Build macOS Apple Silicon (aarch64) & Intel (x86_64) cdylibs
+        working-directory: native
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+
+      - name: Stage and verify macOS binaries
+        run: |
+          set -euo pipefail
+          mkdir -p native/dist/macos-aarch64 native/dist/macos-x86_64
+          cp native/target/aarch64-apple-darwin/release/libresvg4j.dylib native/dist/macos-aarch64/libresvg4j.dylib
+          cp native/target/x86_64-apple-darwin/release/libresvg4j.dylib native/dist/macos-x86_64/libresvg4j.dylib
+          file native/dist/macos-aarch64/libresvg4j.dylib | grep -q "arm64"
+          file native/dist/macos-x86_64/libresvg4j.dylib | grep -q "x86_64"
+
+      - name: Upload macOS aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-aarch64
+          path: native/dist/macos-aarch64/libresvg4j.dylib
+          if-no-files-found: error
+
+      - name: Upload macOS x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-x86_64
+          path: native/dist/macos-x86_64/libresvg4j.dylib
+          if-no-files-found: error
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Build MR-JAR and verify FFM backend (JDK 25)
+        run: |
+          set -euo pipefail
+          ./mvnw install -B "-Dresvg4j.core.test.native.path=${{ github.workspace }}/native/dist/macos-aarch64/libresvg4j.dylib"
+          jar tf resvg4j-core/target/resvg4j-core-*.jar | grep -q "^META-INF/versions/22/dev/rsgo/resvg4j/FfmNativeBridge.class$"
+          jar tf resvg4j-core/target/resvg4j-core-*.jar | grep -q "^META-INF/versions/22/dev/rsgo/resvg4j/NativeBridgeProvider.class$"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify same MR-JAR on JDK 21
+        run: ./mvnw failsafe:integration-test failsafe:verify -pl resvg4j -B
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify same MR-JAR on JDK 17
+        run: ./mvnw failsafe:integration-test failsafe:verify -pl resvg4j -B
+
+  java-test:
+    name: Java ${{ matrix.java }} (${{ matrix.target.platform }})
+    needs: [build-natives, macos-build-and-test]
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21', '25']
+        target:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            lib_name: libresvg4j.so
+          - os: windows-latest
+            platform: windows-x86_64
+            lib_name: resvg4j.dll
+
+    runs-on: ${{ matrix.target.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux CJK & DejaVu fonts for text tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-dejavu-core fonts-noto-cjk
+
+      - name: Download all 5 prebuilt native binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native/dist
+          merge-multiple: false
+
+      - name: Flatten downloaded native directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          for d in native/dist/native-*; do
+            plat="${d#native/dist/native-}"
+            mv "$d" "native/dist/$plat"
+          done
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Build and test all Maven modules (zero Rust on test runner)
+        shell: bash
+        run: |
+          ./mvnw verify -B \
+            "-Dresvg4j.core.test.native.path=${{ github.workspace }}/native/dist/${{ matrix.target.platform }}/${{ matrix.target.lib_name }}"
+
+  validate-version:
+    name: Validate Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Validate release version format (no credentials)
+        id: ver
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_INPUT_VERSION: ${{ inputs.version }}
+          RAW_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$RAW_INPUT_VERSION"
+          else
+            if [[ "$RAW_REF_NAME" != v* ]]; then
+              echo "ERROR: Release tag must start with 'v', got: $RAW_REF_NAME" >&2
+              exit 1
+            fi
+            VERSION="${RAW_REF_NAME#v}"
+          fi
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "ERROR: Invalid release version format: '$VERSION'" >&2
+            exit 1
+          fi
+          if [[ "$VERSION" == *SNAPSHOT* ]] || [[ "$VERSION" == *snapshot* ]]; then
+            echo "ERROR: SNAPSHOT versions cannot be published by the release workflow: '$VERSION'" >&2
+            exit 1
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Validated release version: $VERSION"
+
+  publish:
+    name: Publish to Maven Central & GitHub Release
+    needs: [validate-version, rust-test, build-natives, macos-build-and-test, java-test]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.validate-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download all 5 prebuilt native binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native/dist
+          merge-multiple: false
+
+      - name: Flatten and verify all 5 platform binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          for d in native/dist/native-*; do
+            plat="${d#native/dist/native-}"
+            mv "$d" "native/dist/$plat"
+          done
+          for expected in \
+            native/dist/linux-x86_64/libresvg4j.so \
+            native/dist/linux-aarch64/libresvg4j.so \
+            native/dist/macos-aarch64/libresvg4j.dylib \
+            native/dist/macos-x86_64/libresvg4j.dylib \
+            native/dist/windows-x86_64/resvg4j.dll; do
+            test -s "$expected" || { echo "Missing native binary: $expected" >&2; exit 1; }
+          done
+
+      - name: Set up JDK 25 with GPG key
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          server-id: central
+          server-username: CENTRAL_USERNAME
+          server-password: CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+
+      - name: Set Maven release version
+        shell: bash
+        run: ./mvnw versions:set "-DnewVersion=${RELEASE_VERSION}" -DgenerateBackupPoms=false -B
+
+      - name: Build, sign, and stage Central Portal bundle (before upload)
+        shell: bash
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: ./mvnw -Prelease clean deploy -DskipTests -DskipUpload=true -B
+
+      - name: Verify signed Central Portal bundle contents byte-for-byte
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE="target/central-publishing/central-bundle.zip"
+          test -s "$BUNDLE" || { echo "ERROR: Missing staged bundle: $BUNDLE" >&2; exit 1; }
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          unzip -q "$BUNDLE" -d "$VERIFY_DIR"
+
+          BASE="${VERIFY_DIR}/dev/rsgo"
+          verify_artifact_files() {
+            local f="$1"
+            test -s "$f" || { echo "ERROR: Missing artifact in bundle: $f" >&2; exit 1; }
+            for ext in .asc .md5 .sha1 .sha256 .sha512; do
+              test -s "${f}${ext}" || { echo "ERROR: Missing checksum/signature: ${f}${ext}" >&2; exit 1; }
+            done
+            gpg --batch --verify "${f}.asc" "$f" 2>/dev/null || {
+              echo "ERROR: GPG signature verification failed for $f" >&2
+              gpg --batch --verify "${f}.asc" "$f"
+              exit 1
+            }
+          }
+
+          for pom_mod in resvg4j-parent resvg4j-natives; do
+            verify_artifact_files "${BASE}/${pom_mod}/${RELEASE_VERSION}/${pom_mod}-${RELEASE_VERSION}.pom"
+          done
+
+          for jar_mod in \
+            resvg4j-core \
+            resvg4j \
+            resvg4j-natives-linux-x86_64 \
+            resvg4j-natives-linux-aarch64 \
+            resvg4j-natives-macos-aarch64 \
+            resvg4j-natives-macos-x86_64 \
+            resvg4j-natives-windows-x86_64; do
+            PREFIX="${BASE}/${jar_mod}/${RELEASE_VERSION}/${jar_mod}-${RELEASE_VERSION}"
+            for suffix in ".pom" ".jar" "-sources.jar" "-javadoc.jar"; do
+              verify_artifact_files "${PREFIX}${suffix}"
+            done
+          done
+
+          # Verify resvg4j-core Multi-Release JAR (both Java 17 base and Java 22 FFM overlay, sealed, no internal package)
+          CORE_JAR="${BASE}/resvg4j-core/${RELEASE_VERSION}/resvg4j-core-${RELEASE_VERSION}.jar"
+          jar --validate --file "$CORE_JAR"
+          MANIFEST=$(unzip -p "$CORE_JAR" META-INF/MANIFEST.MF)
+          printf '%s\n' "$MANIFEST" | grep -q "Multi-Release: true"
+          printf '%s\n' "$MANIFEST" | grep -q "Sealed: true"
+          CORE_LIST=$(jar tf "$CORE_JAR")
+          printf '%s\n' "$CORE_LIST" | grep -q "^dev/rsgo/resvg4j/NativeBridgeProvider.class$"
+          printf '%s\n' "$CORE_LIST" | grep -q "^META-INF/versions/22/dev/rsgo/resvg4j/NativeBridgeProvider.class$"
+          printf '%s\n' "$CORE_LIST" | grep -q "^META-INF/versions/22/dev/rsgo/resvg4j/FfmNativeBridge.class$"
+          if printf '%s\n' "$CORE_LIST" | grep -q "^dev/rsgo/resvg4j/internal/"; then
+            echo "ERROR: Unexpected internal package found in $CORE_JAR" >&2
+            exit 1
+          fi
+
+          # Verify resvg4j-core sources JAR includes both Java 17 base and Java 22 sources
+          CORE_SRC="${BASE}/resvg4j-core/${RELEASE_VERSION}/resvg4j-core-${RELEASE_VERSION}-sources.jar"
+          SRC_LIST=$(jar tf "$CORE_SRC")
+          printf '%s\n' "$SRC_LIST" | grep -q "^dev/rsgo/resvg4j/Resvg.java$"
+          printf '%s\n' "$SRC_LIST" | grep -q "^META-INF/versions/22/dev/rsgo/resvg4j/FfmNativeBridge.java$"
+          printf '%s\n' "$SRC_LIST" | grep -q "^META-INF/versions/22/dev/rsgo/resvg4j/NativeBridgeProvider.java$"
+
+          # Verify all 5 native JARs contain the exact binary matching native/dist byte-for-byte
+          check_native_jar() {
+            local plat="$1"
+            local lib="$2"
+            local jar_file="${BASE}/resvg4j-natives-${plat}/${RELEASE_VERSION}/resvg4j-natives-${plat}-${RELEASE_VERSION}.jar"
+            local entry="META-INF/resvg4j/natives/${plat}/${lib}"
+            local extracted="${VERIFY_DIR}/extracted-${plat}-${lib}"
+            jar tf "$jar_file" | grep -q "^${entry}$" || {
+              echo "ERROR: $jar_file missing exact entry $entry" >&2
+              exit 1
+            }
+            unzip -p "$jar_file" "$entry" > "$extracted"
+            cmp -s "$extracted" "native/dist/${plat}/${lib}" || {
+              echo "ERROR: $jar_file native bytes do not match native/dist/${plat}/${lib}" >&2
+              exit 1
+            }
+          }
+
+          check_native_jar linux-x86_64 libresvg4j.so
+          check_native_jar linux-aarch64 libresvg4j.so
+          check_native_jar macos-aarch64 libresvg4j.dylib
+          check_native_jar macos-x86_64 libresvg4j.dylib
+          check_native_jar windows-x86_64 resvg4j.dll
+
+          # Prepare GitHub Release assets from the exact verified bundle
+          mkdir -p release-assets
+          cp "$CORE_JAR" release-assets/
+          cp "${BASE}/resvg4j/${RELEASE_VERSION}/resvg4j-${RELEASE_VERSION}.jar" release-assets/
+          for plat in linux-x86_64 linux-aarch64 macos-aarch64 macos-x86_64 windows-x86_64; do
+            cp "${BASE}/resvg4j-natives-${plat}/${RELEASE_VERSION}/resvg4j-natives-${plat}-${RELEASE_VERSION}.jar" release-assets/
+          done
+          cp native/dist/linux-x86_64/libresvg4j.so release-assets/libresvg4j-linux-x86_64.so
+          cp native/dist/linux-aarch64/libresvg4j.so release-assets/libresvg4j-linux-aarch64.so
+          cp native/dist/macos-aarch64/libresvg4j.dylib release-assets/libresvg4j-macos-aarch64.dylib
+          cp native/dist/macos-x86_64/libresvg4j.dylib release-assets/libresvg4j-macos-x86_64.dylib
+          cp native/dist/windows-x86_64/resvg4j.dll release-assets/resvg4j-windows-x86_64.dll
+          ls -lh release-assets/
+
+      - name: Upload verified bundle to Maven Central and wait for PUBLISHED
+        if: github.event_name == 'push' || inputs.publish_central
+        shell: bash
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BUNDLE="target/central-publishing/central-bundle.zip"
+          AUTH_TOKEN=$(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 -w 0)
+
+          RESP_FILE="$(mktemp)"
+          trap 'rm -f "$RESP_FILE"' EXIT
+
+          UPLOAD_HTTP=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X POST \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC&name=resvg4j-${RELEASE_VERSION}" \
+            -H "Authorization: Bearer ${AUTH_TOKEN}" \
+            -F "bundle=@${BUNDLE};type=application/octet-stream")
+
+          if [ "$UPLOAD_HTTP" -lt 200 ] || [ "$UPLOAD_HTTP" -ge 300 ]; then
+            echo "ERROR: Central Portal upload failed with HTTP ${UPLOAD_HTTP}:" >&2
+            cat "$RESP_FILE" >&2
+            echo "" >&2
+            exit 1
+          fi
+
+          DEPLOYMENT_ID=$(tr -d '[:space:]' < "$RESP_FILE")
+          if [ -z "$DEPLOYMENT_ID" ]; then
+            echo "ERROR: Central Portal returned HTTP ${UPLOAD_HTTP} with an empty deployment ID" >&2
+            exit 1
+          fi
+          echo "Uploaded verified bundle. Deployment ID: $DEPLOYMENT_ID"
+
+          MAX_ATTEMPTS=180
+          CONSECUTIVE_ERRORS=0
+          MAX_CONSECUTIVE_ERRORS=12
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            set +e
+            STATUS_HTTP=$(curl -sS --max-time 30 -o "$RESP_FILE" -w '%{http_code}' -X POST -d "" \
+              "https://central.sonatype.com/api/v1/publisher/status?id=${DEPLOYMENT_ID}" \
+              -H "Authorization: Bearer ${AUTH_TOKEN}")
+            CURL_RC=$?
+            set -e
+
+            if [ "$CURL_RC" -ne 0 ]; then
+              CONSECUTIVE_ERRORS=$((CONSECUTIVE_ERRORS + 1))
+              echo "Poll ${attempt}/${MAX_ATTEMPTS}: transient curl error (rc=${CURL_RC}, consecutive=${CONSECUTIVE_ERRORS}/${MAX_CONSECUTIVE_ERRORS})" >&2
+              if [ "$CONSECUTIVE_ERRORS" -ge "$MAX_CONSECUTIVE_ERRORS" ]; then
+                echo "ERROR: Too many consecutive transport errors while polling deployment ${DEPLOYMENT_ID}" >&2
+                exit 1
+              fi
+              sleep 10
+              continue
+            fi
+
+            if [ "$STATUS_HTTP" -eq 401 ] || [ "$STATUS_HTTP" -eq 403 ] || [ "$STATUS_HTTP" -eq 404 ]; then
+              echo "ERROR: Central Portal status check failed with terminal HTTP ${STATUS_HTTP}:" >&2
+              cat "$RESP_FILE" >&2
+              echo "" >&2
+              exit 1
+            fi
+
+            if [ "$STATUS_HTTP" -lt 200 ] || [ "$STATUS_HTTP" -ge 300 ]; then
+              CONSECUTIVE_ERRORS=$((CONSECUTIVE_ERRORS + 1))
+              echo "Poll ${attempt}/${MAX_ATTEMPTS}: transient HTTP ${STATUS_HTTP} (consecutive=${CONSECUTIVE_ERRORS}/${MAX_CONSECUTIVE_ERRORS}):" >&2
+              cat "$RESP_FILE" >&2
+              echo "" >&2
+              if [ "$CONSECUTIVE_ERRORS" -ge "$MAX_CONSECUTIVE_ERRORS" ]; then
+                echo "ERROR: Too many consecutive HTTP errors while polling deployment ${DEPLOYMENT_ID}" >&2
+                exit 1
+              fi
+              sleep 10
+              continue
+            fi
+
+            STATE=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("deploymentState","") if isinstance(d, dict) else "")' < "$RESP_FILE" 2>/dev/null || echo "__INVALID_JSON__")
+
+            if [ "$STATE" = "__INVALID_JSON__" ] || [ -z "$STATE" ]; then
+              CONSECUTIVE_ERRORS=$((CONSECUTIVE_ERRORS + 1))
+              echo "Poll ${attempt}/${MAX_ATTEMPTS}: unexpected status payload (consecutive=${CONSECUTIVE_ERRORS}/${MAX_CONSECUTIVE_ERRORS}):" >&2
+              cat "$RESP_FILE" >&2
+              echo "" >&2
+              if [ "$CONSECUTIVE_ERRORS" -ge "$MAX_CONSECUTIVE_ERRORS" ]; then
+                echo "ERROR: Too many consecutive invalid status payloads for deployment ${DEPLOYMENT_ID}" >&2
+                exit 1
+              fi
+              sleep 10
+              continue
+            fi
+
+            CONSECUTIVE_ERRORS=0
+            echo "Poll ${attempt}/${MAX_ATTEMPTS}: deploymentState=${STATE}"
+            if [ "$STATE" = "PUBLISHED" ]; then
+              echo "Maven Central deployment PUBLISHED successfully."
+              exit 0
+            fi
+            if [ "$STATE" = "FAILED" ]; then
+              echo "ERROR: Maven Central deployment FAILED:" >&2
+              cat "$RESP_FILE" >&2
+              echo "" >&2
+              exit 1
+            fi
+            sleep 10
+          done
+
+          echo "ERROR: Timed out waiting for Maven Central deployment ${DEPLOYMENT_ID} to reach PUBLISHED state." >&2
+          exit 1
+
+      - name: Create GitHub Release (only after Maven Central PUBLISHED)
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
