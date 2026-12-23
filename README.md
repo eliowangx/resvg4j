@@ -1,6 +1,7 @@
 # resvg4j
 
 [![CI](https://github.com/eliowangx/resvg4j/actions/workflows/ci.yml/badge.svg)](https://github.com/eliowangx/resvg4j/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/dev.rsgo/resvg4j.svg)](https://central.sonatype.com/artifact/dev.rsgo/resvg4j)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Java](https://img.shields.io/badge/Java-17%2B-orange.svg)](pom.xml)
 
@@ -10,6 +11,7 @@ High-performance Java bindings for the Rust [**`resvg`**](https://github.com/lin
 - **Java 17+ Multi-Release JAR** (CI-tested on JDK 17 / 21 / 25): Automatically routes to **FFM (Project Panama)** on Java 22+ and **JNI** on Java 17–21 with zero API changes, automatic JNI fallback, and optional `-Dresvg4j.backend=jni|ffm` override.
 - **Pixel-accurate & fast**: Single coarse-grained native boundary (`SVG bytes -> PNG / straight-alpha RGBA`), with proper premultiplied-to-straight alpha demultiplication for `BufferedImage.TYPE_INT_ARGB`.
 - **Docker-friendly fonts**: First-class `loadFont(Path)`, `loadFont(byte[])`, and `loadFontsDir(Path)` APIs to eliminate CJK `□□□` tofu glyphs in minimal Linux containers.
+- **Safe by default**: Local filesystem `<image href>` reads are blocked by default; SVGZ decompression, nested SVGs, embedded raster images, and output pixel budgets are strictly bounded.
 
 ## Quickstart
 
@@ -76,10 +78,15 @@ try (ResvgRenderer renderer = ResvgRenderer.builder()
 | macOS Intel | `resvg4j-natives-macos-x86_64` | `libresvg4j.dylib` |
 | Windows x86_64 | `resvg4j-natives-windows-x86_64` | `resvg4j.dll` |
 
-Override native library path manually if needed:
+Optional JVM flags (JDK 24+ native access notice, custom native library path, or custom temp extraction directory):
 
 ```bash
+# Silence restricted native access warnings on JDK 24+
+java --enable-native-access=ALL-UNNAMED -jar app.jar
+
+# Override native library path or temp extraction directory
 java -Dresvg4j.native.path=/path/to/libresvg4j.so -jar app.jar
+java -Dresvg4j.native.tempDir=/writable/tmp -jar app.jar
 ```
 
 ## Building Locally
