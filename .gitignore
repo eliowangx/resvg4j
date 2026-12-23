@@ -1,0 +1,21 @@
+# Maven
+target/
+dependency-reduced-pom.xml
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+
+# Rust / Cargo
+native/target/
+native/dist/
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Internal planning docs (kept locally, not published)
+docs-internal/
