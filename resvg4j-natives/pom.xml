@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>dev.rsgo</groupId>
+        <artifactId>resvg4j-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>resvg4j-natives</artifactId>
+    <packaging>pom</packaging>
+
+    <name>resvg4j Natives Aggregator</name>
+    <description>Platform-specific prebuilt native shared library packages for resvg4j</description>
+
+    <modules>
+        <module>resvg4j-natives-linux-x86_64</module>
+        <module>resvg4j-natives-linux-aarch64</module>
+        <module>resvg4j-natives-macos-aarch64</module>
+        <module>resvg4j-natives-macos-x86_64</module>
+        <module>resvg4j-natives-windows-x86_64</module>
+    </modules>
+
+    <properties>
+        <resvg4j.natives.stage.dir>${project.basedir}/../../native/dist</resvg4j.natives.stage.dir>
+    </properties>
+
+    <build>
+        <resources>
+            <resource>
+                <directory>${resvg4j.natives.stage.dir}/${resvg4j.native.platform}</directory>
+                <targetPath>META-INF/resvg4j/natives/${resvg4j.native.platform}</targetPath>
+                <filtering>false</filtering>
+            </resource>
+        </resources>
+    </build>
+
+    <profiles>
+        <!-- Keep native binaries out of -sources.jar and skip javadoc generation on non-Java modules -->
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-source-plugin</artifactId>
+                        <configuration>
+                            <excludeResources>true</excludeResources>
+                            <forceCreation>true</forceCreation>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-javadoc-plugin</artifactId>
+                        <configuration>
+                            <skip>true</skip>
+                        </configuration>
+                    </plugin>
+                </plugins>
+                <pluginManagement>
+                    <plugins>
+                        <plugin>
+                            <groupId>org.apache.maven.plugins</groupId>
+                            <artifactId>maven-jar-plugin</artifactId>
+                            <executions>
+                                <execution>
+                                    <id>attach-empty-javadoc</id>
+                                    <phase>package</phase>
+                                    <goals>
+                                        <goal>jar</goal>
+                                    </goals>
+                                    <configuration>
+                                        <classifier>javadoc</classifier>
+                                        <forceCreation>true</forceCreation>
+                                        <excludes>
+                                            <exclude>**/*</exclude>
+                                        </excludes>
+                                    </configuration>
+                                </execution>
+                            </executions>
+                        </plugin>
+                    </plugins>
+                </pluginManagement>
+            </build>
+        </profile>
+    </profiles>
+</project>
